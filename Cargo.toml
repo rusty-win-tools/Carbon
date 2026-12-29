@@ -1,0 +1,22 @@
+[package]
+name = "carbon"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pulse_ui = { path = "ui" }
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "tiff", "webp"] }
+lopdf = { version = "0.48", default-features = false }
+rfd = "0.15"
+windows = { version = "0.61", features = [
+    "Data_Pdf", "Storage_Streams", "Win32_Storage_FileSystem", "Win32_System_WinRT",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 2
+strip = true
