@@ -1,5 +1,5 @@
 use crate::{
-    pdf::{self, Existing, Ink, Overlay, Visibility},
+    pdf::{self, Existing, Ink, Note, Origin, Overlay, Visibility},
     render::{Apartment, Renderer},
     vision::{self, Corners, Estimate, InkOptions, Placement, Registered, Template},
 };
@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage, imageops};
 use pulse_ui::egui::{self, ColorImage};
 use std::{
+    borrow::Cow,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -30,7 +31,10 @@ pub enum Search {
 }
 
 pub enum Job {
-    Open(PathBuf),
+    Open {
+        paths: Vec<PathBuf>,
+        append: bool,
+    },
     Page {
         index: usize,
         existing: Vec<Visibility>,
@@ -44,12 +48,17 @@ pub enum Job {
         path: PathBuf,
         existing: Vec<Visibility>,
         layers: Vec<Overlay>,
+        notes: Vec<Note>,
+        order: Vec<usize>,
     },
 }
 
 pub struct Loaded {
     pub path: PathBuf,
     pub pages: usize,
+    pub combined: bool,
+    pub origins: Vec<Origin>,
+    pub thumbnails: Vec<Arc<ColorImage>>,
     pub existing: Vec<Existing>,
     pub page: Arc<ColorImage>,
 }
@@ -158,7 +167,7 @@ impl Drop for Worker {
 }
 
 struct Book {
-    source: PathBuf,
+    sources: Vec<PathBuf>,
     bytes: Vec<u8>,
     renderer: Renderer,
     pages: Vec<Template>,
@@ -175,34 +184,70 @@ struct Cache {
 }
 
 fn perform(book: &mut Option<Book>, job: Job, notice: &Notifications) -> Result<Event> {
-    if let Job::Open(path) = job {
-        notice.progress("Reading the original PDF", 0.)?;
-        let mut bytes = Vec::new();
-        File::open(&path)?
-            .take((128 << 20) + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 128 << 20, "Choose a PDF of 128 MiB or less");
-        let (count, existing) = pdf::inspect(&bytes)?;
+    if let Job::Open { paths, append } = job {
+        ensure!(
+            !paths.is_empty() && paths.len() <= 500,
+            "Choose 1 to 500 PDFs"
+        );
+        let mut sources = Vec::new();
+        let mut inputs = Vec::new();
+        let mut budget = 128 << 20;
+        if append {
+            let old = book.as_ref().context("Open a PDF first")?;
+            sources.clone_from(&old.sources);
+            budget = (128_usize << 20).saturating_sub(old.bytes.len());
+            inputs.push((old.sources[0].as_path(), old.bytes.as_slice()));
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            notice.progress(format!("Reading {}", path.display()), 0.)?;
+            let file =
+                File::open(&path).with_context(|| format!("Cannot open {}", path.display()))?;
+            ensure!(file.metadata()?.is_file(), "Choose a regular PDF file");
+            let mut bytes = Vec::new();
+            file.take(budget as u64 + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() <= budget,
+                "Choose PDFs totaling at most 128 MiB"
+            );
+            budget -= bytes.len();
+            sources.push(path.clone());
+            files.push((path, bytes));
+        }
+        let bytes = if sources.len() == 1 {
+            files.pop().unwrap().1
+        } else {
+            notice.progress("Combining original pages and annotations", 0.04)?;
+            inputs.extend(files.iter().map(|(p, b)| (p.as_path(), b.as_slice())));
+            pdf::assemble(&inputs, None)?
+        };
+        drop(files);
+        let path = sources[0].clone();
+        let combined = sources.len() > 1;
+        let (origins, existing) = pdf::inspect(&bytes, &path)?;
+        let count = origins.len();
         let renderer = Renderer::open(&bytes)?;
         ensure!(
             renderer.count()? == count,
             "The Windows renderer and PDF reader disagree about the page count"
         );
         let mut pages = Vec::with_capacity(count);
+        let mut thumbnails = Vec::with_capacity(count);
         for i in 0..count {
             notice.progress(
                 format!("Indexing page {} of {count}", i + 1),
-                i as f32 / count as f32,
+                0.1 + 0.88 * i as f32 / count as f32,
             )?;
             let page = renderer
                 .page(i, 576)
                 .with_context(|| format!("Cannot index page {}", i + 1))?;
             pages.push(Template::new(&page));
+            thumbnails.push(scaled(&page, 180));
         }
         notice.progress("Preparing the page preview", 0.99)?;
         let page = preview(&renderer.page(0, PREVIEW)?);
         *book = Some(Book {
-            source: path.clone(),
+            sources,
             bytes,
             renderer,
             pages,
@@ -211,6 +256,9 @@ fn perform(book: &mut Option<Book>, job: Job, notice: &Notifications) -> Result<
         return Ok(Event::Loaded(Loaded {
             path,
             pages: count,
+            combined,
+            origins,
+            thumbnails,
             existing,
             page,
         }));
@@ -231,7 +279,7 @@ fn perform(book: &mut Option<Book>, job: Job, notice: &Notifications) -> Result<
                         other => other,
                     })
                     .collect();
-                let bytes = pdf::annotate(&book.bytes, &states, &[])?;
+                let bytes = pdf::annotate(&book.bytes, &states, &[], &[])?;
                 Renderer::open(&bytes)?.page(index, PREVIEW)?
             };
             Ok(Event::Page(index, preview(&page)))
@@ -245,18 +293,32 @@ fn perform(book: &mut Option<Book>, job: Job, notice: &Notifications) -> Result<
             path,
             existing,
             layers,
+            notes,
+            order,
         } => {
             ensure!(
-                book.source != path,
+                !book.sources.contains(&path),
                 "Choose a different filename from the original PDF"
             );
             notice.progress("Building and checking transparent layers", 0.2)?;
-            let output = pdf::annotate(&book.bytes, &existing, &layers)?;
+            let mut output = if existing.is_empty() && layers.is_empty() && notes.is_empty() {
+                Cow::Borrowed(book.bytes.as_slice())
+            } else {
+                Cow::Owned(pdf::annotate(&book.bytes, &existing, &layers, &notes)?)
+            };
+            if !order.iter().copied().eq(0..book.pages.len()) {
+                notice.progress("Verifying page order and source labels", 0.6)?;
+                output = Cow::Owned(pdf::assemble(&[(&book.sources[0], &output)], Some(&order))?);
+            }
+            ensure!(
+                Renderer::open(&output)?.count()? == book.pages.len(),
+                "Windows could not verify the exported page count"
+            );
             notice.progress("Saving a new PDF", 0.9)?;
             pdf::publish(&path, &output)?;
             Ok(Event::Saved(path))
         }
-        Job::Open(_) => unreachable!(),
+        Job::Open { .. } => unreachable!(),
     }
 }
 
@@ -290,8 +352,12 @@ fn photo(path: &Path) -> Result<RgbImage> {
 }
 
 fn preview(photo: &RgbImage) -> Arc<ColorImage> {
+    scaled(photo, PREVIEW)
+}
+
+fn scaled(photo: &RgbImage, edge: u32) -> Arc<ColorImage> {
     let (w, h) = photo.dimensions();
-    let factor = (PREVIEW as f32 / w.max(h) as f32).min(1.);
+    let factor = (edge as f32 / w.max(h) as f32).min(1.);
     let scaled = imageops::thumbnail(
         photo,
         (w as f32 * factor).round() as u32,

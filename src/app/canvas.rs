@@ -115,14 +115,12 @@ impl Canvas {
         t: Palette,
         images: Vec<Arc<ColorImage>>,
         mut corners: Option<&mut Corners>,
-    ) {
+    ) -> Option<(Response, Rect)> {
         let size = ui.available_size().max(vec2(1., 1.));
         let (response, paint) = ui.allocate_painter(size, Sense::click_and_drag());
         let bounds = response.rect;
         paint.rect_filled(bounds, 10, t.surface);
-        let Some(main) = images.first() else {
-            return;
-        };
+        let main = images.first()?;
         let raw = vec2(main.size[0] as f32, main.size[1] as f32);
         let frame = bounds.shrink(if corners.is_some() { 20. } else { 9. });
         let fit = (frame.width() / raw.x)
@@ -226,5 +224,6 @@ impl Canvas {
                 );
             }
         }
+        Some((response, rect))
     }
 }

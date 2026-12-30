@@ -49,7 +49,11 @@ impl Carbon {
                 ui.label(small(t, "Select a saved layer to review its page."));
                 for (i, layer) in book.existing.iter().enumerate() {
                     ui.push_id(("old", i), |ui| {
-                        let detail = format!("Page {}   ·   Saved layer", layer.page + 1);
+                        let detail = format!(
+                            "Output {}   ·   {}",
+                            self.plan.number(layer.page),
+                            book.origins[layer.page].label()
+                        );
                         let response = layer_row(ui, t, &layer.name, &detail, false, |ui| {
                             ui.add_enabled_ui(idle, |ui| {
                                 if visibility(ui, &mut self.existing[i]) {
@@ -84,8 +88,8 @@ impl Carbon {
                 format!("{:.0}%", m.confidence * 100.)
             };
             detail = format!(
-                "Page {}   ·   {confidence}   ·   {detail}",
-                m.placement.page + 1
+                "Output {}   ·   {confidence}   ·   {detail}",
+                self.plan.number(m.placement.page)
             );
         }
         let response = layer_row(ui, t, &name(&photo.path), &detail, status.blocks(), |ui| {
@@ -138,10 +142,11 @@ impl Carbon {
             );
             return;
         };
-        let mut index = self.page;
+        let current = self.plan.number(self.page) - 1;
+        let mut index = current;
         let count = book.pages;
         ui.add_enabled_ui(self.busy.is_none(), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled_ui(index > 0, |ui| {
                         glyph_button(ui, "\u{e76b}", "Previous page  (PgUp)")
@@ -181,26 +186,52 @@ impl Carbon {
                                     .is_some_and(|r| r.estimate.placement.page == self.page)
                         })
                         .count();
-                ui.label(small(
-                    t,
-                    format!("{shown} shown layers   ·   Last applied previews"),
-                ));
+                ui.label(small(t, format!("{shown} shown layers")));
                 if ui.button("Layers").clicked() {
                     self.tab = 1;
                 }
+                if ui.button("Arrange").clicked() {
+                    self.plan.select(self.page);
+                    self.tab = 3;
+                }
+                if ui.selectable_label(self.comments, "Comments").clicked() {
+                    self.comments = !self.comments;
+                    self.placing = None;
+                }
+                if ui.button("Add note").clicked() {
+                    self.comments = true;
+                    self.placing = Some(Pin::New);
+                }
             });
         });
-        if index != self.page {
-            self.action = Some(Action::Page(index));
+        ui.label(format!(
+            "Output {}   ←   {}",
+            current + 1,
+            book.origins[self.page].label()
+        ));
+        if index != current {
+            self.action = Some(Action::Page(self.plan.order[index]));
         }
-        self.review.controls(ui, false);
-        let images = self.composite(self.page, book.page.clone());
-        self.review.show(ui, t, images, None);
+        if self.comments {
+            let (mut left, mut right) = workspace::split(ui);
+            self.review_canvas(&mut left);
+            self.comment_panel(&mut right);
+        } else {
+            self.review_canvas(ui);
+        }
     }
 
     pub(super) fn guide(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
         let topics = [
+            (
+                "Combine and arrange",
+                "Open multiple PDFs or use Add PDFs (Ctrl+M) to append. In Arrange pages, drag a thumbnail to its new position or select it and use Ctrl+Left / Right. Double-click for Page review. Output numbers change; source names and original pages stay with their marks. Combined and reordered copies include these filenames in bookmarks and page labels.",
+            ),
+            (
+                "Pin a comment",
+                "In Page review choose Add note, click the page and type your text. Use Comments to edit or move new pins before saving. A PDF reader’s Comments panel shows saved notes. Both notes and handwriting are optional.",
+            ),
             (
                 "1   Photograph the paper",
                 "Use one flat sheet per photo. Show all four edges against a darker surface, in even light. Drop an original PDF and JPG, PNG, WebP, BMP or TIFF photos together, or add either first.",

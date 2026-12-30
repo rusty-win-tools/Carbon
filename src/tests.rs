@@ -5,7 +5,7 @@ use lopdf::{Document, Object, Stream, dictionary};
 use render::{Apartment, Renderer};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -109,6 +109,7 @@ fn transparent_stamps_round_trip_without_flattening_searchable_text() -> Result<
                 ink: stroke(740, 560),
             },
         ],
+        &[],
     )?;
     assert!(output.starts_with(&input));
     let doc = Document::load_mem(&output)?;
@@ -154,11 +155,11 @@ fn transparent_stamps_round_trip_without_flattening_searchable_text() -> Result<
         assert_eq!(alpha.iter().filter(|&&a| a == 200).count(), 24);
         assert_eq!(alpha.iter().filter(|&&a| a == 0).count(), 24 * 23);
     }
-    let (_, previous) = pdf::inspect(&output)?;
+    let (_, previous) = pdf::inspect(&output, Path::new("copy.pdf"))?;
     assert_eq!(previous[0].visibility, Visibility::Shown);
     assert_eq!(previous[1].visibility, Visibility::Hidden);
-    let updated = pdf::annotate(&output, &[Visibility::Omit, Visibility::Shown], &[])?;
-    let (_, remaining) = pdf::inspect(&updated)?;
+    let updated = pdf::annotate(&output, &[Visibility::Omit, Visibility::Shown], &[], &[])?;
+    let (_, remaining) = pdf::inspect(&updated, Path::new("copy.pdf"))?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].visibility, Visibility::Shown);
     assert_eq!(remaining[0].page, 1);
@@ -174,6 +175,138 @@ fn transparent_stamps_round_trip_without_flattening_searchable_text() -> Result<
             .len(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn combined_pages_retain_searchable_streams_origins_notes_and_independent_layers() -> Result<()> {
+    let _apartment = Apartment::start()?;
+    let plain = sample_pdf();
+    let annotated = pdf::annotate(
+        &plain,
+        &[],
+        &[Overlay {
+            page: 0,
+            visibility: Visibility::Hidden,
+            ink: stroke(560, 740),
+        }],
+        &[Note {
+            page: 1,
+            x: 0.25,
+            y: 0.75,
+            text: "Review 記録".into(),
+        }],
+    )?;
+    let second = pdf::annotate(&annotated, &[Visibility::Shown], &[], &[])?;
+    let order = [4, 0, 5, 1, 2, 3];
+    let merged = pdf::assemble(
+        &[
+            (Path::new(r"A\Résumé.pdf"), &annotated),
+            (Path::new(r"B\Résumé.pdf"), &second),
+        ],
+        Some(&order),
+    )?;
+    let name = Path::new("output.pdf");
+    let (trace, layers) = pdf::inspect(&merged, name)?;
+    let result = Document::load_mem(&merged)?;
+    let input = Document::load_mem(&plain)?;
+    let pages = result.get_pages();
+    let labels = result
+        .catalog()?
+        .get(b"PageLabels")?
+        .as_dict()?
+        .get(b"Nums")?
+        .as_array()?;
+    let mut bookmark = result
+        .catalog()?
+        .get_deref(b"Outlines", &result)?
+        .as_dict()?;
+    let renderer = Renderer::open(&merged)?;
+    assert_eq!(renderer.count()?, 6);
+    for (i, &source) in order.iter().enumerate() {
+        let page = i as u32 + 1;
+        let original = (source % 3 + 1) as u32;
+        assert_eq!(trace[i].file, "Résumé.pdf");
+        assert_eq!(
+            (trace[i].source, trace[i].page),
+            (source / 3 + 1, original as usize)
+        );
+        assert_eq!(
+            result.get_page_content(pages[&page]),
+            input.get_page_content(input.get_pages()[&original])
+        );
+        assert_eq!(
+            result.extract_text(&[page])?,
+            input.extract_text(&[original])?
+        );
+        assert_eq!(
+            lopdf::decode_text_string(labels[i * 2 + 1].as_dict()?.get(b"P")?)?,
+            trace[i].label()
+        );
+        bookmark = bookmark
+            .get_deref(if i == 0 { b"First" } else { b"Next" }, &result)?
+            .as_dict()?;
+        assert_eq!(
+            lopdf::decode_text_string(bookmark.get(b"Title")?)?,
+            trace[i].label()
+        );
+        assert_eq!(
+            bookmark
+                .get_deref(b"A", &result)?
+                .as_dict()?
+                .get(b"D")?
+                .as_array()?[0]
+                .as_reference()?,
+            pages[&page]
+        );
+        let picture = renderer.page(i, 740)?;
+        if original == 2 {
+            assert!(picture.width() > picture.height());
+            let note = result.get_page_annotations(pages[&page])?[0];
+            assert_eq!(
+                lopdf::decode_text_string(note.get(b"Contents")?)?,
+                "Review 記録"
+            );
+            let rect = note.get(b"Rect")?.as_array()?;
+            assert_eq!(rect[0].as_float()?, 429.5);
+            assert_eq!(rect[1].as_float()?, 184.5);
+        }
+    }
+    assert_eq!(
+        layers
+            .iter()
+            .map(|l| (l.page, l.visibility))
+            .collect::<Vec<_>>(),
+        [(1, Visibility::Hidden), (5, Visibility::Shown)]
+    );
+    assert_eq!(result.get_page_annotations(pages[&2])?.len(), 2);
+    let next = pdf::annotate(&merged, &[Visibility::Shown, Visibility::Omit], &[], &[])?;
+    let (origins, adjusted) = pdf::inspect(&next, name)?;
+    assert_eq!(origins, trace);
+    assert_eq!(adjusted.len(), 1);
+    assert_eq!(
+        (adjusted[0].page, adjusted[0].visibility),
+        (1, Visibility::Shown)
+    );
+    Ok(())
+}
+
+#[test]
+fn assembly_rejects_damaged_sources_and_invalid_page_plans() -> Result<()> {
+    let original = sample_pdf();
+    let source = (Path::new("a.pdf"), original.as_slice());
+    for bad in [&[1, 2][..], &[1, 1, 0], &[0, 2, 8]] {
+        assert!(pdf::assemble(&[source], Some(bad)).is_err());
+    }
+    assert!(pdf::assemble(&[source, (Path::new("bad.pdf"), b"not a PDF")], None).is_err());
+    let mut damaged = Document::load_mem(&original)?;
+    let id = damaged.get_pages()[&1];
+    damaged
+        .get_dictionary_mut(id)?
+        .set("Contents", Object::Reference((1_000_000, 0)));
+    let mut bytes = Vec::new();
+    damaged.save_to(&mut bytes)?;
+    assert!(pdf::assemble(&[(source.0, &bytes)], None).is_err());
     Ok(())
 }
 
@@ -321,19 +454,119 @@ impl Drop for Fixture {
 }
 
 fn wait(worker: &Worker, job: Job) -> Event {
+    match finish(worker, job) {
+        Event::Failed(err) => panic!("{err}"),
+        event => event,
+    }
+}
+
+fn finish(worker: &Worker, job: Job) -> Event {
     assert!(worker.send(job));
     let start = std::time::Instant::now();
     loop {
         if let Some(event) = worker.next_event() {
             match event {
                 Event::Progress(..) => (),
-                Event::Failed(err) => panic!("{err}"),
                 event => return event,
             }
         }
         assert!(start.elapsed() < Duration::from_secs(100));
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+#[test]
+fn appending_is_transactional_and_export_maps_new_notes_to_reordered_pages() -> Result<()> {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = Fixture(PathBuf::from("target").join(format!("carbon-append-{unique}")));
+    fs::create_dir_all(&dir.0)?;
+    let a = dir.0.join("first.pdf");
+    let b = dir.0.join("second.pdf");
+    let bad = dir.0.join("empty.pdf");
+    let copy = dir.0.join("combined.pdf");
+    let plain = sample_pdf();
+    fs::write(&a, &plain)?;
+    fs::write(
+        &b,
+        pdf::annotate(
+            &plain,
+            &[],
+            &[Overlay {
+                page: 0,
+                visibility: Visibility::Shown,
+                ink: stroke(560, 740),
+            }],
+            &[],
+        )?,
+    )?;
+    fs::write(&bad, [])?;
+    let worker = Worker::start(&pulse_ui::egui::Context::default());
+    wait(
+        &worker,
+        Job::Open {
+            paths: vec![a.clone()],
+            append: false,
+        },
+    );
+    let Event::Loaded(book) = wait(
+        &worker,
+        Job::Open {
+            paths: vec![b.clone()],
+            append: true,
+        },
+    ) else {
+        panic!("No combined document");
+    };
+    assert_eq!((book.origins.len(), book.thumbnails.len()), (6, 6));
+    assert_eq!(book.existing[0].page, 3);
+    assert!(matches!(
+        finish(
+            &worker,
+            Job::Open {
+                paths: vec![bad],
+                append: true
+            }
+        ),
+        Event::Failed(_)
+    ));
+    let order = [3, 0, 2, 5, 1, 4];
+    wait(
+        &worker,
+        Job::Save {
+            path: copy.clone(),
+            existing: vec![Visibility::Hidden],
+            layers: vec![],
+            order: order.to_vec(),
+            notes: vec![Note {
+                page: 1,
+                x: 0.1,
+                y: 0.6,
+                text: "New comment".into(),
+            }],
+        },
+    );
+    let bytes = fs::read(&copy)?;
+    let (origins, layers) = pdf::inspect(&bytes, &copy)?;
+    for (index, &page) in order.iter().enumerate() {
+        assert_eq!(origins[index], book.origins[page]);
+    }
+    assert_eq!(
+        (layers[0].page, layers[0].visibility),
+        (0, Visibility::Hidden)
+    );
+    let doc = Document::load_mem(&bytes)?;
+    assert_eq!(
+        doc.get_page_annotations(doc.get_pages()[&5])?[0]
+            .get(b"Contents")?
+            .as_str()?,
+        b"New comment"
+    );
+    let next = pdf::assemble(&[(&copy, &bytes), (&a, &plain)], None)?;
+    let (more, _) = pdf::inspect(&next, &copy)?;
+    assert_eq!(&more[..6], origins);
+    assert_eq!(more[6].source, 3);
+    assert_eq!(fs::read(a)?, plain);
+    Ok(())
 }
 
 #[test]
@@ -351,7 +584,13 @@ fn file_to_file_worker_round_trip_and_no_clobber() -> Result<()> {
     capture(&Renderer::open(&input)?.page(0, 1100)?).save(&photo)?;
     let worker = Worker::start(&pulse_ui::egui::Context::default());
     assert!(matches!(
-        wait(&worker, Job::Open(source.clone())),
+        wait(
+            &worker,
+            Job::Open {
+                paths: vec![source.clone()],
+                append: false
+            }
+        ),
         Event::Loaded(_)
     ));
     let Event::Processed(item) = wait(
@@ -376,6 +615,8 @@ fn file_to_file_worker_round_trip_and_no_clobber() -> Result<()> {
             Job::Save {
                 path: copy.clone(),
                 existing: vec![],
+                order: vec![0, 1, 2],
+                notes: vec![],
                 layers: vec![Overlay {
                     page: 0,
                     visibility: Visibility::Shown,
@@ -388,7 +629,7 @@ fn file_to_file_worker_round_trip_and_no_clobber() -> Result<()> {
     let output = fs::read(&copy)?;
     let parsed = Document::load_mem(&output)?;
     assert!(parsed.extract_text(&[1])?.contains("Cobalt invoice 3429"));
-    assert_eq!(pdf::inspect(&output)?.1.len(), 1);
+    assert_eq!(pdf::inspect(&output, &copy)?.1.len(), 1);
     let rendered = Renderer::open(&output)?;
     assert_eq!(rendered.count()?, 3);
     let annotated = rendered.page(0, 900)?;
@@ -400,7 +641,7 @@ fn file_to_file_worker_round_trip_and_no_clobber() -> Result<()> {
         blues > 500,
         "Saved annotation not rendered: {blues} blue pixels"
     );
-    let hidden = pdf::annotate(&output, &[Visibility::Hidden], &[])?;
+    let hidden = pdf::annotate(&output, &[Visibility::Hidden], &[], &[])?;
     let invisible = Renderer::open(&hidden)?.page(0, 900)?;
     let hidden_blues = invisible
         .pixels()

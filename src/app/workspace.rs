@@ -16,7 +16,7 @@ pub(super) fn visibility(ui: &mut Ui, value: &mut Visibility) -> bool {
     *value != before
 }
 
-fn split(ui: &mut Ui) -> (Ui, Ui) {
+pub(super) fn split(ui: &mut Ui) -> (Ui, Ui) {
     let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let side = (bounds.width() * 0.34).clamp(266., 325.);
     let mut preview = bounds;
@@ -35,7 +35,13 @@ impl Carbon {
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
         let idle = self.busy.is_none();
-        let title = ["Match & refine", "Layers", "Page review", "Guide"][self.tab];
+        let title = [
+            "Match & refine",
+            "Layers",
+            "Page review",
+            "Arrange pages",
+            "Guide",
+        ][self.tab];
         if self.tab != 0 || self.original.is_some() || !self.photos.is_empty() {
             pulse_ui::header(ui, title, |ui| {
                 let reason = self.save_blocker();
@@ -57,11 +63,19 @@ impl Carbon {
                         self.action = Some(Action::ChoosePhotos);
                     }
                     if ui
-                        .button("Open PDF")
-                        .on_hover_text("Open the original  (Ctrl+O)")
+                        .button("Open PDFs")
+                        .on_hover_text("Start a new session  (Ctrl+O)")
                         .clicked()
                     {
                         self.action = Some(Action::ChoosePdf);
+                    }
+                    if self.original.is_some()
+                        && ui
+                            .button("Add PDFs")
+                            .on_hover_text("Append without losing edits  (Ctrl+M)")
+                            .clicked()
+                    {
+                        self.action = Some(Action::Append);
                     }
                 });
             });
@@ -99,7 +113,15 @@ impl Carbon {
                     badge(ui, t, &format!("{count} layers"));
                 }
                 ui.label(small(t, format!("{} pages", book.pages)));
-                ui.add(Label::new(small(t, name(&book.path))).truncate())
+                let title = if book.combined {
+                    format!(
+                        "Combined from {} sources",
+                        book.origins.iter().map(|o| o.source).max().unwrap_or(1)
+                    )
+                } else {
+                    name(&book.path)
+                };
+                ui.add(Label::new(small(t, title)).truncate())
                     .on_hover_text(book.path.display().to_string());
             });
         }
@@ -187,7 +209,7 @@ impl Carbon {
                     ui.heading(if waiting {
                         "Choose the original PDF"
                     } else {
-                        "Bring handwritten notes back to the PDF"
+                        "Arrange PDFs and bring back paper notes"
                     });
                     ui.label(small(
                         t,
@@ -197,14 +219,14 @@ impl Carbon {
                                 self.photos.len()
                             )
                         } else {
-                            "Drop one PDF and printout photos here, together or in any order."
+                            "Drop one or more PDFs here. Include printout photos to match handwritten notes."
                                 .into()
                         },
                     ));
                     ui.add_space(8.);
                     ui.add_enabled_ui(self.busy.is_none(), |ui| {
                         ui.vertical_centered(|ui| {
-                            if primary(ui, t, "Open original PDF").clicked() {
+                            if primary(ui, t, "Open PDFs").clicked() {
                                 self.action = Some(Action::ChoosePdf);
                             }
                             if ui.button("Add photos first").clicked() {
@@ -253,14 +275,22 @@ impl Carbon {
             );
             ScrollArea::vertical().show(&mut right, |ui| {
                 panel(ui, t, |ui| {
-                    ui.label(section("Original ready"));
+                    ui.label(section("Document ready"));
                     ui.label(format!(
                         "Page {} of {}",
-                        self.page + 1,
+                        self.plan.number(self.page),
                         self.original.as_ref().unwrap().pages
                     ));
-                    if ui.button("Browse pages").clicked() {
+                    ui.label(small(
+                        t,
+                        self.original.as_ref().unwrap().origins[self.page].label(),
+                    ));
+                    if ui.button("Review & comment").clicked() {
                         self.tab = 2;
+                    }
+                    if ui.button("Arrange pages").clicked() {
+                        self.plan.select(self.page);
+                        self.tab = 3;
                     }
                     ui.separator();
                     ui.label("Drop photos in any order. Keep all four paper edges visible.");
@@ -338,8 +368,13 @@ impl Carbon {
             View::Aligned => "The corrected photo, before print subtraction",
             View::Ink => "Only this photo’s extracted marks, shown on white",
         };
-        ui.add(Label::new(small(t, format!("p. {}   ·   {note}", page + 1))).truncate())
-            .on_hover_text(note);
+        let origin = self.original.as_ref().unwrap().origins[page].label();
+        let detail = format!(
+            "Output {}   ·   {origin}   ·   {note}",
+            self.plan.number(page)
+        );
+        ui.add(Label::new(small(t, &detail)).truncate())
+            .on_hover_text(detail);
         let images = match self.canvas.view {
             View::Overlay => self.composite(page, result.original.clone()),
             View::Original => vec![result.original.clone()],
@@ -466,14 +501,17 @@ impl Carbon {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("PDF page");
-            let mut number = photo.place.page + 1;
+            let mut number = self.plan.number(photo.place.page);
             ui.add(DragValue::new(&mut number).range(1..=pages).speed(0.15));
-            photo.place.page = number - 1;
+            photo.place.page = self.plan.order[number - 1];
             ui.label(small(t, format!("of {pages}")));
         });
+        let origin = self.original.as_ref().unwrap().origins[photo.place.page].label();
+        ui.add(Label::new(small(t, &origin)).truncate())
+            .on_hover_text(origin);
         if let Some(second) = r.estimate.alternative
             && ui
-                .small_button(format!("Try second match: p. {}", second + 1))
+                .small_button(format!("Try second match: p. {}", self.plan.number(second)))
                 .clicked()
         {
             photo.place.page = second;

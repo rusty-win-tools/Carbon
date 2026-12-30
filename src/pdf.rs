@@ -16,6 +16,10 @@ use windows::{
     core::HSTRING,
 };
 
+mod assembly;
+pub use assembly::Origin;
+pub(crate) use assembly::{assemble, inspect};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     Shown,
@@ -64,12 +68,20 @@ pub struct Overlay {
     pub ink: Arc<Ink>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Note {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+}
+
 fn parse(bytes: &[u8]) -> Result<Document> {
     let options = LoadOptions::with_max_decompressed_size(64 << 20);
     let doc =
         Document::load_mem_with_options(bytes, options).context("Cannot read the PDF structure")?;
     ensure!(
-        !doc.is_encrypted() && !doc.was_encrypted(),
+        !doc.trailer.has(b"Encrypt") && !doc.is_encrypted() && !doc.was_encrypted(),
         "Choose an unencrypted PDF"
     );
     ensure!(
@@ -105,15 +117,20 @@ fn contains(list: &[Object], id: ObjectId) -> bool {
     list.iter().any(|o| o.as_reference().ok() == Some(id))
 }
 
-fn previous(doc: &Document) -> Result<Vec<Existing>> {
-    let oc = child(doc, doc.catalog()?, b"OCProperties")?;
-    let defaults = child(doc, &oc, b"D")?;
+fn switched_off(doc: &Document, oc: &Dictionary) -> Result<impl Fn(ObjectId) -> bool> {
+    let defaults = child(doc, oc, b"D")?;
     let off = array(doc, &defaults, b"OFF")?;
     let on = array(doc, &defaults, b"ON")?;
     let base_off = defaults
         .get(b"BaseState")
         .and_then(Object::as_name)
         .is_ok_and(|v| v == b"OFF");
+    Ok(move |id| contains(&off, id) || (base_off && !contains(&on, id)))
+}
+
+fn previous(doc: &Document) -> Result<Vec<Existing>> {
+    let oc = child(doc, doc.catalog()?, b"OCProperties")?;
+    let hidden = switched_off(doc, &oc)?;
     let mut result = Vec::new();
     for (page, id) in doc.page_iter().enumerate() {
         for entry in array(doc, doc.get_dictionary(id)?, b"Annots")? {
@@ -132,13 +149,12 @@ fn previous(doc: &Document) -> Result<Vec<Existing>> {
                 continue;
             };
             let name = doc.get_dictionary(group)?.get(b"Name")?.as_str()?;
-            let hidden = contains(&off, group) || (base_off && !contains(&on, group));
             result.push(Existing {
                 name: String::from_utf8_lossy(name).into_owned(),
                 page,
                 stamp,
                 group,
-                visibility: if hidden {
+                visibility: if hidden(group) {
                     Visibility::Hidden
                 } else {
                     Visibility::Shown
@@ -149,28 +165,29 @@ fn previous(doc: &Document) -> Result<Vec<Existing>> {
     Ok(result)
 }
 
-pub fn inspect(bytes: &[u8]) -> Result<(usize, Vec<Existing>)> {
-    let doc = parse(bytes)?;
-    let pages = doc.page_iter().count();
-    ensure!(
-        (1..=500).contains(&pages),
-        "Choose a PDF with 1 to 500 pages"
-    );
-    Ok((pages, previous(&doc)?))
-}
-
-fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Result<Option<&'a Object>> {
-    let mut dict = doc.get_dictionary(page)?;
+fn inherited_entry<'a>(
+    doc: &'a Document,
+    mut id: ObjectId,
+    key: &[u8],
+) -> Result<Option<(ObjectId, &'a Object)>> {
     for _ in 0..64 {
+        let dict = doc.get_dictionary(id)?;
         if dict.has(key) {
-            return Ok(Some(dict.get_deref(key, doc)?));
+            return Ok(Some((id, dict.get(key)?)));
         }
         if !dict.has(b"Parent") {
             return Ok(None);
         }
-        dict = dict.get_deref(b"Parent", doc)?.as_dict()?;
+        id = dict.get(b"Parent")?.as_reference()?;
     }
     bail!("Invalid page hierarchy")
+}
+
+fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Result<Option<&'a Object>> {
+    let Some((_, value)) = inherited_entry(doc, page, key)? else {
+        return Ok(None);
+    };
+    Ok(Some(doc.dereference(value)?.1))
 }
 
 fn page_box(doc: &Document, page: ObjectId) -> Result<([f32; 4], i64)> {
@@ -291,6 +308,43 @@ fn stamp(
     Ok((annot, group))
 }
 
+fn pin(update: &mut IncrementalDocument, page: ObjectId, note: &Note) -> Result<ObjectId> {
+    ensure!(
+        (0.0..=1.).contains(&note.x)
+            && (0.0..=1.).contains(&note.y)
+            && !note.text.trim().is_empty()
+            && note.text.chars().count() <= 4000,
+        "Choose a point on the page and enter a comment (up to 4,000 characters)"
+    );
+    let ([left, bottom, right, top], rotation) = page_box(update.get_prev_documents(), page)?;
+    // Convert from the rotated, cropped Windows preview to unrotated PDF coordinates.
+    let (u, v) = match rotation {
+        90 => (note.y, note.x),
+        180 => (1. - note.x, note.y),
+        270 => (1. - note.y, 1. - note.x),
+        _ => (note.x, 1. - note.y),
+    };
+    let (w, h) = (right - left, top - bottom);
+    let size = 21_f32.min(w).min(h);
+    let x = left + (u * w - size / 2.).clamp(0., w - size);
+    let y = bottom + (v * h - size / 2.).clamp(0., h - size);
+    let doc = &mut update.new_document;
+    let icon = doc.add_object(Stream::new(
+        dictionary! {
+            "Type"=>"XObject", "Subtype"=>"Form",
+            "BBox"=>vec![0.into(),0.into(),20.into(),20.into()],
+            "Resources"=>Dictionary::new(),
+        },
+        b"q 1 .84 .24 rg .28 .2 .05 RG 1 1 18 18 re B 4 14 m 16 14 l 4 10 m 16 10 l 4 6 m 11 6 l S Q\n".to_vec(),
+    ));
+    Ok(doc.add_object(dictionary! {
+        "Type"=>"Annot", "Subtype"=>"Text", "Name"=>"Comment", "P"=>page,
+        "T"=>Object::string_literal("Rusty Carbon"), "Contents"=>lopdf::text_string(note.text.trim()),
+        "Rect"=>[x,y,x+size,y+size].map(Object::from).to_vec(),
+        "F"=>4, "C"=>vec![1.into(),0.84.into(),0.24.into()], "AP"=>dictionary!{"N"=>icon},
+    }))
+}
+
 fn annotations<'a>(
     doc: &Document,
     edits: &'a mut BTreeMap<ObjectId, Vec<Object>>,
@@ -303,7 +357,12 @@ fn annotations<'a>(
     })
 }
 
-pub fn annotate(bytes: &[u8], existing: &[Visibility], layers: &[Overlay]) -> Result<Vec<u8>> {
+pub fn annotate(
+    bytes: &[u8],
+    existing: &[Visibility],
+    layers: &[Overlay],
+    notes: &[Note],
+) -> Result<Vec<u8>> {
     let doc = parse(bytes)?;
     let pages: Vec<_> = doc.page_iter().collect();
     let old = previous(&doc)?;
@@ -362,6 +421,13 @@ pub fn annotate(bytes: &[u8], existing: &[Visibility], layers: &[Overlay]) -> Re
             Visibility::Omit => unreachable!(),
         }
     }
+    let mut pinned = Vec::new();
+    for note in notes {
+        let &page = pages.get(note.page).context("Note page is out of range")?;
+        let id = pin(&mut update, page, note)?;
+        annotations(update.get_prev_documents(), &mut edits, page)?.push(id.into());
+        pinned.push((page, id));
+    }
     for (page, annots) in edits {
         update.opt_clone_object_to_new_document(page)?;
         update
@@ -391,6 +457,14 @@ pub fn annotate(bytes: &[u8], existing: &[Visibility], layers: &[Overlay]) -> Re
             && previous(&check)?.len() == expected,
         "Could not verify pages and layers. No copy was saved"
     );
+    for ((page, id), note) in pinned.into_iter().zip(notes) {
+        ensure!(
+            contains(&array(&check, check.get_dictionary(page)?, b"Annots")?, id)
+                && lopdf::decode_text_string(check.get_dictionary(id)?.get(b"Contents")?)?
+                    == note.text.trim(),
+            "Could not verify a page comment. No copy was saved"
+        );
+    }
     Ok(output)
 }
 

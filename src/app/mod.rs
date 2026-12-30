@@ -1,11 +1,13 @@
+mod arrange;
 mod canvas;
 mod layers;
 mod workspace;
 
+use arrange::{Pin, Plan};
 use canvas::{Canvas, View};
 use carbon::{
-    Corners, Event, InkOptions, Job, Loaded, Overlay, Placement, Processed, Search, Visibility,
-    Worker,
+    Corners, Event, InkOptions, Job, Loaded, Note, Overlay, Placement, Processed, Search,
+    Visibility, Worker,
 };
 use pulse_ui::{
     Shell, eframe,
@@ -29,6 +31,11 @@ pub struct Carbon {
     quitting: bool,
     dirty: bool,
     original: Option<Loaded>,
+    plan: Plan,
+    notes: Vec<Note>,
+    comments: bool,
+    placing: Option<Pin>,
+    focus_pin: Option<usize>,
     existing: Vec<Visibility>,
     photos: Vec<Photo>,
     selected: usize,
@@ -142,6 +149,7 @@ impl Photo {
 
 enum Action {
     ChoosePdf,
+    Append,
     ChoosePhotos,
     Save,
     Process(usize, Search),
@@ -152,15 +160,16 @@ enum Action {
 }
 
 enum Work {
-    Open(Vec<PathBuf>),
+    Open { photos: Vec<PathBuf>, append: bool },
     Photo(usize),
     Page(usize),
     Save,
 }
 
 enum Confirm {
-    Replace(PathBuf, Vec<PathBuf>),
+    Replace(Vec<PathBuf>, Vec<PathBuf>),
     Remove(usize),
+    RemoveNote(usize),
     Quit,
 }
 
@@ -186,6 +195,11 @@ impl Carbon {
             quitting: false,
             dirty: false,
             original: None,
+            plan: Plan::default(),
+            notes: Vec::new(),
+            comments: false,
+            placing: None,
+            focus_pin: None,
             existing: vec![],
             photos: vec![],
             selected: 0,
@@ -195,7 +209,10 @@ impl Carbon {
             page: 0,
             refresh: false,
         };
-        app.import(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        app.import(
+            std::env::args_os().skip(1).map(PathBuf::from).collect(),
+            false,
+        );
         app
     }
 
@@ -246,7 +263,7 @@ impl Carbon {
         }
     }
 
-    fn import(&mut self, paths: Vec<PathBuf>) {
+    fn import(&mut self, paths: Vec<PathBuf>, append: bool) {
         if paths.is_empty() {
             return;
         }
@@ -256,7 +273,7 @@ impl Carbon {
             return;
         }
         self.error = None;
-        let mut pdf = None;
+        let mut pdfs = Vec::new();
         let mut photos = Vec::new();
         for path in paths {
             let ext = path
@@ -265,11 +282,7 @@ impl Carbon {
                 .to_string_lossy()
                 .to_ascii_lowercase();
             if ext == "pdf" {
-                if pdf.is_some() {
-                    self.error = Some("Add one original PDF at a time.".into());
-                    return;
-                }
-                pdf = Some(path);
+                pdfs.push(path);
             } else if PHOTO_TYPES.contains(&ext.as_str()) {
                 photos.push(path);
             } else {
@@ -279,11 +292,18 @@ impl Carbon {
                 ));
             }
         }
-        if let Some(path) = pdf {
-            if self.original.is_some() && (!self.photos.is_empty() || self.dirty) {
-                self.confirm = Some(Confirm::Replace(path, photos));
+        if !pdfs.is_empty() {
+            let append = append && self.original.is_some();
+            if !append && self.original.is_some() && (!self.photos.is_empty() || self.dirty) {
+                self.confirm = Some(Confirm::Replace(pdfs, photos));
             } else {
-                self.send(Job::Open(path), Work::Open(photos));
+                self.send(
+                    Job::Open {
+                        paths: pdfs,
+                        append,
+                    },
+                    Work::Open { photos, append },
+                );
             }
         } else if !photos.is_empty() {
             self.add(photos);
@@ -328,23 +348,41 @@ impl Carbon {
             let work = self.busy.take();
             match event {
                 Event::Loaded(book) => {
-                    if self.original.is_some() {
-                        self.photos.clear();
-                        self.dirty = false;
+                    let Some(Work::Open { photos, append }) = work else {
+                        continue;
+                    };
+                    if !append {
+                        if self.original.is_some() {
+                            self.photos.clear();
+                            self.dirty = false;
+                        }
+                        self.plan = Plan::default();
+                        self.notes.clear();
+                        self.comments = false;
+                        self.existing.clear();
+                        self.inspect(0);
                     }
-                    self.existing = book.existing.iter().map(|s| s.visibility).collect();
+                    self.placing = None;
+                    self.focus_pin = None;
+                    self.plan.extend(book.pages);
+                    self.existing.extend(
+                        book.existing
+                            .iter()
+                            .skip(self.existing.len())
+                            .map(|s| s.visibility),
+                    );
                     self.refresh = !self.existing.is_empty();
+                    self.dirty |= book.combined;
+                    if book.combined {
+                        self.tab = 3;
+                    } else if self.photos.is_empty() && !self.existing.is_empty() {
+                        self.tab = 1;
+                    }
                     self.original = Some(book);
                     self.page = 0;
                     self.review = Canvas::default();
-                    self.inspect(0);
                     self.paused = false;
-                    if let Some(Work::Open(extra)) = work {
-                        self.add(extra);
-                    }
-                    if self.photos.is_empty() && !self.existing.is_empty() {
-                        self.tab = 1;
-                    }
+                    self.add(photos);
                 }
                 Event::Processed(data) => {
                     if let Some(Work::Photo(i)) = work {
@@ -400,14 +438,23 @@ impl Carbon {
                 photo.status(self.cutoff).text()
             ));
         }
-        if self.photos.iter().all(|p| p.state == Visibility::Omit)
+        if let Some(note) = self.notes.iter().find(|n| n.text.trim().is_empty()) {
+            return Some(format!(
+                "Finish or remove the blank comment on page {}.",
+                self.plan.number(note.page)
+            ));
+        }
+        if !book.combined
+            && !self.plan.reordered()
+            && self.notes.is_empty()
+            && self.photos.iter().all(|p| p.state == Visibility::Omit)
             && book
                 .existing
                 .iter()
                 .map(|l| l.visibility)
                 .eq(self.existing.iter().copied())
         {
-            return Some("Add ink or change an existing layer before saving a copy.".into());
+            return Some("Add PDFs, reorder pages, add a comment or change a layer first.".into());
         }
         None
     }
@@ -421,15 +468,29 @@ impl Carbon {
                 .position(|p| p.status(self.cutoff).blocks())
             {
                 self.inspect(i);
+            } else if let Some(i) = self
+                .notes
+                .iter()
+                .position(|note| note.text.trim().is_empty())
+            {
+                self.comments = true;
+                self.focus_pin = Some(i);
+                self.action = Some(Action::Page(self.notes[i].page));
             }
             return;
         }
-        let source = &self.original.as_ref().unwrap().path;
+        let book = self.original.as_ref().unwrap();
+        let source = &book.path;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let kind = if book.combined || self.plan.reordered() {
+            "arranged"
+        } else {
+            "notes"
+        };
         let mut dialog = rfd::FileDialog::new()
             .set_parent(frame)
             .set_title("Save a new PDF • existing files are protected")
-            .set_file_name(format!("{stem} - notes.pdf"))
+            .set_file_name(format!("{stem} - {kind}.pdf"))
             .add_filter("PDF", &["pdf"]);
         if let Some(dir) = source.parent() {
             dialog = dialog.set_directory(dir);
@@ -456,6 +517,8 @@ impl Carbon {
                     path,
                     existing: self.existing.clone(),
                     layers,
+                    notes: self.notes.clone(),
+                    order: self.plan.order.clone(),
                 },
                 Work::Save,
             );
@@ -472,13 +535,19 @@ impl Carbon {
         }
         self.error = None;
         match action {
-            Action::ChoosePdf => {
-                if let Some(path) = rfd::FileDialog::new()
+            Action::ChoosePdf | Action::Append => {
+                let append = matches!(action, Action::Append);
+                if let Some(paths) = rfd::FileDialog::new()
                     .set_parent(frame)
-                    .add_filter("Original PDF", &["pdf"])
-                    .pick_file()
+                    .set_title(if append {
+                        "Add PDFs to the end"
+                    } else {
+                        "Open one or more PDFs"
+                    })
+                    .add_filter("PDFs", &["pdf"])
+                    .pick_files()
                 {
-                    self.import(vec![path]);
+                    self.import(paths, append);
                 }
             }
             Action::ChoosePhotos => {
@@ -487,7 +556,7 @@ impl Carbon {
                     .add_filter("Printout photos", PHOTO_TYPES)
                     .pick_files()
                 {
-                    self.import(files);
+                    self.import(files, false);
                 }
             }
             Action::Save => self.save(frame),
@@ -495,6 +564,8 @@ impl Carbon {
             Action::Remove(i) => self.confirm = Some(Confirm::Remove(i)),
             Action::Page(index) => {
                 self.tab = 2;
+                self.plan.select(index);
+                self.placing = None;
                 self.refresh = false;
                 self.send(
                     Job::Page {
@@ -522,13 +593,21 @@ impl Carbon {
             return;
         };
         let (title, detail, button) = match which {
-            Confirm::Replace(path, _) => (
+            Confirm::Replace(paths, _) => (
                 "Replace this session?",
                 format!(
-                    "Opening {} clears the photo queue and all current edits. No files will be changed.",
-                    name(path)
+                    "Opening {} PDF(s) clears the page order, comments, photo queue and all edits. Use Add PDFs to keep this work. No files will be changed.",
+                    paths.len()
                 ),
-                "Open PDF",
+                "Replace session",
+            ),
+            Confirm::RemoveNote(i) => (
+                "Remove this comment?",
+                format!(
+                    "Discard this note from page {} in the current session?",
+                    self.plan.number(self.notes[*i].page)
+                ),
+                "Remove",
             ),
             Confirm::Remove(i) => (
                 "Remove this layer?",
@@ -540,7 +619,8 @@ impl Carbon {
             ),
             Confirm::Quit => (
                 "Close without saving?",
-                "The current queue and unsaved layer edits will be discarded.".into(),
+                "The current queue and unsaved page, comment and layer edits will be discarded."
+                    .into(),
                 "Close",
             ),
         };
@@ -558,7 +638,22 @@ impl Carbon {
             let choice = self.confirm.take().unwrap();
             if yes {
                 match choice {
-                    Confirm::Replace(path, extra) => self.send(Job::Open(path), Work::Open(extra)),
+                    Confirm::Replace(paths, photos) => self.send(
+                        Job::Open {
+                            paths,
+                            append: false,
+                        },
+                        Work::Open {
+                            photos,
+                            append: false,
+                        },
+                    ),
+                    Confirm::RemoveNote(i) => {
+                        self.notes.remove(i);
+                        self.placing = None;
+                        self.focus_pin = None;
+                        self.dirty = true;
+                    }
                     Confirm::Remove(i) => {
                         self.photos.remove(i);
                         self.inspect(
@@ -567,12 +662,15 @@ impl Carbon {
                                 .min(self.photos.len().saturating_sub(1)),
                         );
                         self.dirty = !self.photos.is_empty()
+                            || !self.notes.is_empty()
+                            || self.plan.reordered()
                             || self.original.as_ref().is_some_and(|book| {
-                                !book
-                                    .existing
-                                    .iter()
-                                    .map(|s| s.visibility)
-                                    .eq(self.existing.iter().copied())
+                                book.combined
+                                    || !book
+                                        .existing
+                                        .iter()
+                                        .map(|s| s.visibility)
+                                        .eq(self.existing.iter().copied())
                             });
                     }
                     Confirm::Quit => {
@@ -586,7 +684,7 @@ impl Carbon {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.confirm.is_some() || ctx.wants_keyboard_input() {
+        if self.confirm.is_some() {
             return;
         }
         let ctrl = |key| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key));
@@ -597,17 +695,41 @@ impl Carbon {
         if ctrl(Key::I) {
             self.action = Some(Action::ChoosePhotos);
         }
+        if ctrl(Key::M) {
+            self.action = Some(Action::Append);
+        }
         if ctrl(Key::S) {
             self.action = Some(Action::Save);
+        }
+        if ctx.wants_keyboard_input() {
+            return;
         }
         if self.tab == 2
             && let Some(book) = &self.original
         {
-            if key(Key::PageUp) && self.page > 0 {
-                self.action = Some(Action::Page(self.page - 1));
+            let number = self.plan.number(self.page);
+            if key(Key::PageUp) && number > 1 {
+                self.action = Some(Action::Page(self.plan.order[number - 2]));
             }
-            if key(Key::PageDown) && self.page + 1 < book.pages {
-                self.action = Some(Action::Page(self.page + 1));
+            if key(Key::PageDown) && number < book.pages {
+                self.action = Some(Action::Page(self.plan.order[number]));
+            }
+            if key(Key::Escape) {
+                self.placing = None;
+            }
+        }
+        if self.tab == 3 && !self.plan.order.is_empty() && self.busy.is_none() {
+            let number = self.plan.number(self.plan.selected);
+            if ctrl(Key::ArrowLeft) && number > 1 {
+                self.plan.move_to(number - 1);
+                self.dirty = true;
+            }
+            if ctrl(Key::ArrowRight) && number < self.plan.order.len() {
+                self.plan.move_to(number + 1);
+                self.dirty = true;
+            }
+            if key(Key::Enter) {
+                self.action = Some(Action::Page(self.plan.selected));
             }
         }
         if self.tab != 0 || self.photos.is_empty() {
@@ -653,7 +775,7 @@ impl eframe::App for Carbon {
             }
         }
         if self.confirm.is_none() {
-            self.import(pulse_ui::dropped(ctx));
+            self.import(pulse_ui::dropped(ctx), true);
         }
         self.keyboard(ctx);
         self.shell.nav(
@@ -663,6 +785,7 @@ impl eframe::App for Carbon {
                 ("\u{e70f}", "Match & refine"),
                 ("\u{e81e}", "Layers"),
                 ("\u{e8a5}", "Page review"),
+                ("\u{e8a9}", "Arrange pages"),
                 ("\u{e897}", "Guide"),
             ],
             "Ctrl+O   Open PDF\nCtrl+I    Add photos\nCtrl+S   Save as",
@@ -673,6 +796,7 @@ impl eframe::App for Carbon {
                 0 => self.workspace(ui),
                 1 => self.layers(ui),
                 2 => self.pages(ui),
+                3 => self.arrange(ui),
                 _ => self.guide(ui),
             }
         });
