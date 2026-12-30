@@ -1,10 +1,25 @@
-# Rusty Carbon
-
-![Rusty Carbon](docs/images/banner.svg)
+<p align="center"><img src="docs/images/banner.svg" width="100%" alt="Rusty Carbon: Layer handwritten corrections over original PDF pages"></p>
+<h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Rusty Carbon</h1>
+<p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#combine-reorder-and-comment">Combine, reorder and comment</a> &middot; <a href="#shortcuts">Shortcuts</a> &middot; <a href="#layers-and-privacy">Privacy</a> &middot; <a href="#build-and-test">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Carbon/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
 
 Combine PDF pages, trace each one to its original file, pin comments and bring handwritten corrections back from paper. **The originals are never overwritten.** Existing text stays searchable and selectable; handwriting is not converted to text.
 
-[Download Rusty Carbon for Windows](https://github.com/rusty-win-tools/Carbon/releases/latest) · Windows 10/11, x64 or ARM64
+## Windows downloads
+
+Sign in to GitHub with access to this repository. Check **Settings > System > About > System type** if you're unsure which file to use.
+
+| Your PC | Installer | Portable |
+| --- | --- | --- |
+| Intel or AMD (x64) | [Install x64](https://github.com/rusty-win-tools/Carbon/releases/latest/download/Carbon-windows-x64.msi) | [x64 ZIP](https://github.com/rusty-win-tools/Carbon/releases/latest/download/Carbon-windows-x64.zip) |
+| Windows on Arm (ARM64) | [Install ARM64](https://github.com/rusty-win-tools/Carbon/releases/latest/download/Carbon-windows-arm64.msi) | [ARM64 ZIP](https://github.com/rusty-win-tools/Carbon/releases/latest/download/Carbon-windows-arm64.zip) |
+
+- **Installer:** Close the app before updating. Run the MSI, then open **Rusty Carbon** from Start. It installs for your account only. Uninstall in **Settings > Apps** without removing your data or portable copies.
+- **Portable:** Extract the ZIP to a folder and run `Carbon.exe`. No setup is required.
+
+The [latest release](https://github.com/rusty-win-tools/Carbon/releases/latest) includes standalone executables and checksums.
+To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt` (portable files) or `MSI-SHA256SUMS.txt` (installers).
+
+Requires Windows 10 or 11.
 
 ## Combine, reorder and comment
 
@@ -56,3 +71,16 @@ Scroll to zoom, drag to pan, double-click to fit. Right-click a photo name in **
 Use stable Rust with the MSVC toolchain, Visual Studio C++ build tools and the Windows SDK. Run `.\release.ps1` in PowerShell. The app uses the vendored `pulse_ui` (egui/eframe), native `Windows.Data.Pdf` rendering, `image` for local decoding, `lopdf` for PDF assembly and incremental updates, `rfd` for file dialogs and `winresource` at build time. No separate PDF runtime is required.
 
 `cargo test --locked` runs Windows-native round trips with generated searchable PDFs and simulated camera captures, including multi-source reordering, provenance, Unicode notes, damaged inputs, perspective, shadows, rotation, manual overrides, layer visibility, removal and overwrite protection. These fixtures are not a real-camera accuracy benchmark.
+
+### Build the Windows installer
+
+From the repository root in PowerShell 7.3 or later, with the .NET 8 SDK or newer:
+
+```powershell
+.\release.ps1 -Architecture x64
+.\installer\build.ps1 -Architecture x64
+```
+
+Use `arm64` in both commands for Windows on Arm. The installer script restores WiX 5.0.2
+in a temporary folder and checks the packaged executable against the ZIP before writing
+the MSI to `dist`.
