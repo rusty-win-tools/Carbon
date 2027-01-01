@@ -16,18 +16,22 @@ namespace RustyPreview;
 public sealed partial class MainWindow
 {
     private enum Station { Arrange, Match, Review, Layers, Export }
-    private readonly ProgressBar carbonProgress = new() { IsIndeterminate = true, Width = 130, VerticalAlignment = VerticalAlignment.Center };
+    private readonly ProgressBar carbonProgress = new() { IsIndeterminate = true, Width = 86, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock batchProgress = Caption("");
     private Grid progressRow = new();
     private Button cancelBatch = new();
     private bool stopBatch;
-    private readonly Grid workspace = new() { RowSpacing = 10, ColumnSpacing = 16 };
+    private readonly Grid workspace = new();
+    private Grid panes = new();
+    private readonly Panel fileActions = RustyUi.Toolbar();
+    private readonly ScrollViewer welcome = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center };
+    private Border? unsaved;
     private readonly Grid preview = new();
     private readonly Image picture = new() { Stretch = Stretch.Uniform };
     private readonly Canvas pins = new() { Background = new SolidColorBrush(Colors.Transparent) };
-    private readonly StackPanel inspector = new() { Spacing = 12 };
+    private readonly StackPanel inspector = new() { Spacing = 10 };
     private readonly ContentControl top = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-    private readonly ScrollViewer scroll = new() { Padding = new Thickness(0, 0, 12, 14) };
+    private readonly ScrollViewer scroll = new() { Padding = new Thickness(14, 12, 18, 12), HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private Grid? slot;
     private Station station;
     private JsonElement state;
@@ -62,7 +66,22 @@ public sealed partial class MainWindow
         return row;
     }
 
-    private static TextBlock Explain(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13 };
+    private static TextBlock Explain(string text)
+    {
+        var hint = Caption(text);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        return hint;
+    }
+
+    private static Border Summary(params (string Label, string Value)[] rows)
+    {
+        var panel = new StackPanel { Spacing = 6 };
+        foreach (var (label, value) in rows)
+            panel.Children.Add(RustyUi.Cells((RustyUi.Cell(label, muted: true), 1.6), (RustyUi.Cell(value, numeric: true), 1)));
+        return RustyUi.Inset(panel);
+    }
+
     private void Add(params UIElement[] controls)
     {
         foreach (var control in controls) inspector.Children.Add(control);
@@ -104,16 +123,15 @@ public sealed partial class MainWindow
             batchProgress.Text = "Stopping after this photo…";
             return Task.CompletedTask;
         });
+        AutomationProperties.SetName(carbonProgress, "Processing pages and photos");
         progressRow = Row(carbonProgress, batchProgress, cancelBatch);
         progressRow.Visibility = cancelBatch.Visibility = Visibility.Collapsed;
-        workspace.ColumnDefinitions.Add(new());
-        workspace.ColumnDefinitions.Add(new() { Width = new GridLength(312) });
         workspace.RowDefinitions.Add(new() { Height = GridLength.Auto });
         workspace.RowDefinitions.Add(new() { Height = GridLength.Auto });
         workspace.RowDefinitions.Add(new());
-        Grid.SetColumnSpan(top, 2);
+        top.Margin = new Thickness(0, 0, 0, 10);
         Grid.SetRow(progressRow, 1);
-        Grid.SetColumnSpan(progressRow, 2);
+        progressRow.Margin = new Thickness(0, 0, 0, 8);
         preview.Children.Add(picture);
         preview.Children.Add(pins);
         preview.SizeChanged += (_, _) => redrawPins?.Invoke();
@@ -127,23 +145,36 @@ public sealed partial class MainWindow
                 imageClick((point.X - bounds.Left) / bounds.Width, (point.Y - bounds.Top) / bounds.Height);
         };
         ConfigureCanvas();
-        var card = Card(viewport);
-        card.Padding = new Thickness(10);
-        Grid.SetRow(card, 2);
+        var canvas = RustyUi.Inset(viewport);
+        canvas.Padding = new Thickness(6);
         scroll.Content = inspector;
-        Grid.SetRow(scroll, 2);
-        Grid.SetColumn(scroll, 1);
+        var controls = Card(scroll);
+        controls.Padding = new Thickness(0);
+        const double split = 682;
+        panes = RustyUi.Pair(canvas, controls, split, 1.8);
+        // Keep the two scroll viewers independently bounded at every zoom level.
+        panes.RowDefinitions[0].Height = new GridLength(1, GridUnitType.Star);
+        panes.RowDefinitions[1].Height = new GridLength(0);
+        panes.SizeChanged += (_, args) =>
+        {
+            bool stacked = args.NewSize.Width < split;
+            panes.ColumnDefinitions[1].MinWidth = stacked ? 0 : 320;
+            panes.ColumnDefinitions[1].MaxWidth = stacked ? double.PositiveInfinity : 420;
+            panes.RowDefinitions[1].Height = stacked ? new GridLength(.85, GridUnitType.Star) : new GridLength(0);
+        };
+        Grid.SetRow(panes, 2);
+        Grid.SetRow(welcome, 2);
         workspace.Children.Add(top);
         workspace.Children.Add(progressRow);
-        workspace.Children.Add(card);
-        workspace.Children.Add(scroll);
+        workspace.Children.Add(panes);
+        workspace.Children.Add(welcome);
+        fileActions.Children.Add(ActionButton("Open PDFs…", () => ChoosePdfsAsync(false)));
+        fileActions.Children.Add(ActionButton("Add PDFs…", () => ChoosePdfsAsync(true)));
+        fileActions.Children.Add(ActionButton("Add photos…", AddPhotoAsync));
 
         void Register(Station mode, string label, string glyph)
         {
             var target = new Grid();
-            var actions = Strip(ActionButton("Open PDFs…", () => ChoosePdfsAsync(false), true),
-                ActionButton("Add PDFs…", () => ChoosePdfsAsync(true)),
-                ActionButton("Add photos…", AddPhotoAsync));
             AddPage(label, glyph, target, async () =>
             {
                 slot?.Children.Clear();
@@ -152,7 +183,7 @@ public sealed partial class MainWindow
                 station = mode;
                 scroll.ChangeView(null, 0, null);
                 if (!busy) await RunAsync(() => Task.CompletedTask);
-            }, actions);
+            }, fileActions);
         }
         Register(Station.Arrange, "Arrange pages", "\uE8A5");
         Register(Station.Match, "Match & refine", "\uE91B");
@@ -172,7 +203,7 @@ public sealed partial class MainWindow
         busy = true;
         progressRow.Visibility = Visibility.Visible;
         batchProgress.Text = "Preparing preview…";
-        top.IsEnabled = scroll.IsEnabled = false;
+        top.IsEnabled = scroll.IsEnabled = welcome.IsEnabled = false;
         viewport.IsHitTestVisible = false;
         try
         {
@@ -186,7 +217,7 @@ public sealed partial class MainWindow
         }
         finally
         {
-            top.IsEnabled = scroll.IsEnabled = true;
+            top.IsEnabled = scroll.IsEnabled = welcome.IsEnabled = true;
             viewport.IsHitTestVisible = true;
             progressRow.Visibility = cancelBatch.Visibility = Visibility.Collapsed;
             busy = false;
@@ -323,6 +354,73 @@ public sealed partial class MainWindow
         pins.Children.Add(marker);
     }
 
+    private void ShowWelcome()
+    {
+        var open = ActionButton("Open PDFs…", () => ChoosePdfsAsync(false), true);
+        var photos = ActionButton("Add photos…", AddPhotoAsync);
+        ToolTipService.SetToolTip(open, "Open original PDFs (Ctrl+O)");
+        ToolTipService.SetToolTip(photos, "Add pictures of marked sheets (Ctrl+I)");
+        var actions = RustyUi.Toolbar(open, photos);
+        actions.HorizontalAlignment = HorizontalAlignment.Center;
+        var hint = Explain("Up to 500 pages, 128 MiB and 32 photos. Signed or encrypted PDFs aren’t supported. Sessions stay in memory on this PC.");
+        hint.TextAlignment = TextAlignment.Center;
+        var prompt = new StackPanel
+        {
+            MaxWidth = 466, Spacing = 14, VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                RustyUi.Empty("\uEA90", Waiting > 0 ? "Choose the original PDFs" : "Drop PDFs or photos here",
+                    Waiting > 0 ? "Open the printed source so you can match the queued photos to their pages." :
+                    "Combine pages, pin comments or transfer handwriting from photos of marked sheets. You can add photos first."),
+                actions, hint
+            }
+        };
+        if (Waiting == 0)
+        {
+            welcome.Content = prompt;
+            return;
+        }
+        var waiting = new ListView { MaxHeight = 290, ItemContainerStyle = StyleFor("ResultItem") };
+        AutomationProperties.SetName(waiting, "Photos waiting for the original PDF");
+        foreach (var item in state.GetProperty("waiting").EnumerateArray())
+        {
+            var name = item.GetString() ?? "";
+            var entry = RustyUi.Cells((RustyUi.Cell(name), 5), (RustyUi.Cell($"{waiting.Items.Count + 1}", numeric: true), 1));
+            AutomationProperties.SetName(entry, name);
+            waiting.Items.Add(entry);
+        }
+        var remove = ActionButton("Remove selected…", () => RemovePhotoAsync(waiting.SelectedIndex));
+        remove.IsEnabled = false;
+        waiting.SelectionChanged += (_, _) => remove.IsEnabled = waiting.SelectedIndex >= 0;
+        var queue = Card(new StackPanel
+        {
+            Spacing = 10,
+            Children = { Row(Heading("Waiting photos"), new Grid(), RustyUi.Badge($"{Waiting} / 32")), waiting,
+                RustyUi.Toolbar(remove, ActionButton("Clear queue…", CloseBookAsync)) }
+        });
+        var pair = RustyUi.Pair(prompt, queue, 720);
+        pair.MaxWidth = 950;
+        welcome.Content = pair;
+    }
+
+    private void UpdateBadge()
+    {
+        if (unsaved != null) unsaved.Visibility = ShowIf(modified || Unapplied);
+    }
+
+    private void ViewToolbar(FrameworkElement navigation, string title)
+    {
+        var caption = RustyUi.Cell(title);
+        caption.IsTextSelectionEnabled = true;
+        unsaved = RustyUi.Badge("Unsaved");
+        UpdateBadge();
+        var document = RustyUi.Cells((caption, 1), (unsaved, 1));
+        document.ColumnDefinitions[1].Width = GridLength.Auto;
+        var controls = RustyUi.Toolbar(navigation, ZoomControls(), ActionButton("Close PDFs", CloseBookAsync));
+        controls.HorizontalAlignment = HorizontalAlignment.Right;
+        top.Content = RustyUi.Pair(document, controls, 712, .45);
+    }
+
     private void RenderWorkspace(bool placeNote = false)
     {
         inspector.Children.Clear();
@@ -335,44 +433,30 @@ public sealed partial class MainWindow
         cancelPinPlacement = null;
         picture.Source = raster;
         SizePreview();
+        fileActions.Visibility = top.Visibility = panes.Visibility = ShowIf(LoadedPdf);
+        welcome.Visibility = ShowIf(!LoadedPdf);
         if (!LoadedPdf)
         {
             top.Content = null;
-            var empty = new StackPanel { Spacing = 12, Children = { new FontIcon { Glyph = "\uEA90", FontSize = 64 }, Heading("Choose the original PDF") } };
-            empty.HorizontalAlignment = HorizontalAlignment.Center;
-            empty.VerticalAlignment = VerticalAlignment.Center;
-            if (preview.Children.Count == 2) preview.Children.Add(empty);
-            Add(Heading("Assemble & annotate"),
-                Explain("Open one or more PDFs. Reorder pages without flattening text, pin comments or transfer handwritten corrections from photos."),
-                ActionButton("Choose PDFs…", () => ChoosePdfsAsync(false), true),
-                Explain("Up to 500 pages and 128 MiB. Encrypted or signed PDFs are not supported. Sessions are local and in memory."));
-            if (Waiting > 0)
-            {
-                var waiting = new ListView { MaxHeight = 220, ItemsSource = state.GetProperty("waiting").EnumerateArray().Select(n => n.GetString()).ToArray() };
-                AutomationProperties.SetName(waiting, "Photos waiting for the original PDF");
-                Add(Heading($"Waiting photos · {Waiting}"), waiting,
-                    ActionButton("Remove selected…", () => RemovePhotoAsync(waiting.SelectedIndex)),
-                    ActionButton("Clear queue…", CloseBookAsync));
-            }
-            else Add(Explain("You can also add up to 32 photos first, or drop PDFs and photos together."));
+            unsaved = null;
+            ShowWelcome();
             return;
         }
-        if (preview.Children.Count > 2) preview.Children.RemoveAt(2);
+        welcome.Content = null;
         if (station == Station.Match && Matching)
         {
             BuildMatch();
             return;
         }
-        var back = IconButton("\uE76B", "Previous page");
-        var next = IconButton("\uE76C", "Next page");
+        var back = IconButton("\uE76B", "Previous page (Page Up)");
+        var next = IconButton("\uE76C", "Next page (Page Down)");
         back.IsEnabled = PageIndex > 0;
         next.IsEnabled = PageIndex + 1 < Count;
         back.Click += async (_, _) => await GuardAsync(() => JumpAsync(PageIndex - 1));
         next.Click += async (_, _) => await GuardAsync(() => JumpAsync(PageIndex + 1));
-        var position = new TextBlock { Text = $"{PageIndex + 1} / {Count}", VerticalAlignment = VerticalAlignment.Center };
-        var caption = Caption((modified ? "• " : "") + Pages[PageIndex].GetString());
-        caption.VerticalAlignment = VerticalAlignment.Center;
-        top.Content = Row(Strip(back, position, next), caption, Strip(ZoomControls(), ActionButton("Close PDFs", CloseBookAsync)));
+        var position = RustyUi.Cell($"{PageIndex + 1} / {Count}", numeric: true);
+        AutomationProperties.SetName(position, $"Output page {PageIndex + 1} of {Count}");
+        ViewToolbar(Strip(back, position, next), Pages[PageIndex].GetString() ?? "");
         redrawPins = () =>
         {
             pins.Children.Clear();
@@ -390,9 +474,9 @@ public sealed partial class MainWindow
         {
             case Station.Arrange: BuildOrder(); break;
             case Station.Match:
-                Add(Heading("Transfer handwritten ink"), Explain("Choose a photo of one flat sheet. Include all four edges and use even light. Carbon matches the printed pattern to a page and separates your pen marks locally."),
-                    ActionButton("Choose photos…", AddPhotoAsync, true), Explain("Queue up to 32 photos. Match the batch, then inspect or omit each flagged layer."));
                 if (PhotoCount > 0) BuildBatch();
+                else Add(RustyUi.Empty("\uE91B", "Match a marked sheet", "Use a photo of one flat page with even light and all four edges visible."),
+                    ActionButton("Choose photos…", AddPhotoAsync, true), Explain("Queue up to 32 photos. Match the batch, then inspect or omit each flagged layer."));
                 break;
             case Station.Review: BuildComments(placeNote); break;
             case Station.Layers: BuildLayers(); break;
@@ -403,17 +487,20 @@ public sealed partial class MainWindow
     private void BuildOrder()
     {
         var pages = OrderList();
-        var target = new NumberBox { Header = "Output position", Value = PageIndex + 1, Minimum = 1, Maximum = Count, Width = 126 };
+        var target = new NumberBox { Header = "Output position", Value = PageIndex + 1, Minimum = 1, Maximum = Count, MinWidth = 0 };
         var move = ActionButton("Move here", () => MovePageAsync(PageIndex, (int)target.Value - 1));
         move.VerticalAlignment = VerticalAlignment.Bottom;
+        var position = RustyUi.Cells((target, 1), (move, 1));
+        position.ColumnDefinitions[1].Width = GridLength.Auto;
         var earlier = ActionButton("Earlier", () => MovePageAsync(PageIndex, PageIndex - 1));
         var later = ActionButton("Later", () => MovePageAsync(PageIndex, PageIndex + 1));
         earlier.IsEnabled = PageIndex > 0;
         later.IsEnabled = PageIndex + 1 < Count;
-        Add(Heading($"{Count} pages · {state.GetProperty("sources")} PDFs"), pages,
-            Explain(Pages[PageIndex].GetString() ?? ""), Strip(earlier, later), Strip(target, move),
+        var sources = state.GetProperty("sources").GetInt32();
+        Add(Row(Heading("Output order"), new Grid(), RustyUi.Badge(sources == 1 ? "1 PDF" : $"{sources} PDFs")), pages,
+            RustyUi.Toolbar(earlier, later), position,
             ActionButton("Review this page", () => { GoTo((int)Station.Review); return Task.CompletedTask; }, true),
-            Explain("Drag thumbnails to reorder. Comments, layers and source labels stay with their pages."));
+            Explain("Drag thumbnails or use Ctrl+Left / Right to reorder. Comments, layers and source labels stay with their pages."));
     }
 
     private sealed record NoteEdit(string Text, double X, double Y);
@@ -438,9 +525,10 @@ public sealed partial class MainWindow
             selectedNote = select.SelectedIndex == 0 ? null : list[select.SelectedIndex - 1].i;
             RenderWorkspace();
         };
-        var text = new TextBox { Header = "Comment", MaxLength = 4000, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 100, MaxHeight = 200 };
-        var x = new NumberBox { Header = "Left (%)", Minimum = 0, Maximum = 100, Width = 114, Value = 50 };
-        var y = new NumberBox { Header = "Top (%)", Minimum = 0, Maximum = 100, Width = 114, Value = 50 };
+        var text = new TextBox { Header = "Comment", PlaceholderText = "Type a note for this pin", MaxLength = 4000,
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 110, MaxHeight = 220 };
+        var x = new NumberBox { Header = "Left (%)", Minimum = 0, Maximum = 100, MinWidth = 0, Value = 50 };
+        var y = new NumberBox { Header = "Top (%)", Minimum = 0, Maximum = 100, MinWidth = 0, Value = 50 };
         if (selectedNote is int id && id < notes.GetArrayLength())
         {
             text.Text = notes[id].GetProperty("text").GetString() ?? "";
@@ -461,6 +549,7 @@ public sealed partial class MainWindow
             var current = Input();
             if (newPin || current != original) noteDrafts[key] = current;
             else noteDrafts.Remove(key);
+            UpdateBadge();
         }
         text.TextChanged += (_, _) =>
         {
@@ -475,7 +564,7 @@ public sealed partial class MainWindow
             if (noteDrafts.ContainsKey(key) && double.IsFinite(x.Value) && double.IsFinite(y.Value))
                 Pin(x.Value / 100, y.Value / 100, "+", true);
         };
-        var place = Strip(ActionButton("Add note", () =>
+        var place = RustyUi.Toolbar(ActionButton("Add note", () =>
         {
             selectedNote = null;
             RenderWorkspace(true);
@@ -532,8 +621,9 @@ public sealed partial class MainWindow
         });
         int visible = Layers.EnumerateArray().Count(l => l.GetProperty("page") is { ValueKind: JsonValueKind.Number } p
             && p.GetInt32() == PageIndex && l.GetProperty("mode").GetString() == "Show");
-        Add(Heading($"Page comments · {visible} shown layers"), select, place, cancel, directions,
-            Strip(x, y), text, Strip(save, reset), Explain("Drafts stay in memory until pinned or reset."));
+        Add(Row(Heading($"Comments · {list.Length}"), new Grid(), RustyUi.Badge($"{visible} layers shown")),
+            select, place, cancel, directions, RustyUi.Cells((x, 1), (y, 1)), text, RustyUi.Toolbar(save, reset),
+            Explain("Drafts stay in memory until pinned or reset."));
         if (selectedNote is int index)
             Add(ActionButton("Remove comment", async () =>
             {
@@ -556,19 +646,21 @@ public sealed partial class MainWindow
 
     private void BuildLayers()
     {
-        Add(Heading($"Handwritten layers · {Layers.GetArrayLength()}"));
         if (Layers.GetArrayLength() == 0)
         {
-            Add(Explain("Choose Add photos to extract handwritten notes from printed sheets, or open a PDF containing Carbon layers."));
+            Add(RustyUi.Empty("\uE81E", "No handwritten layers", "Add photos of marked sheets or open a PDF that already has Carbon layers."),
+                ActionButton("Choose photos…", AddPhotoAsync, true));
             return;
         }
+        Add(Row(Heading("Handwritten layers"), new Grid(), RustyUi.Badge($"{Layers.GetArrayLength()}")));
         BuildBatch();
         Add(Explain("Hide embeds the layer switched off. Omit leaves it out of active annotations. Neither option is redaction; previous revisions may still contain the ink."));
     }
 
     private void BuildCopy()
     {
-        Add(Heading($"{Count} output pages"), Explain($"{state.GetProperty("notes").GetArrayLength()} new comments · {state.GetProperty("layers").GetArrayLength()} tracked layers"));
+        Add(Summary(("Output pages", $"{Count}"), ("New comments", $"{state.GetProperty("notes").GetArrayLength()}"),
+            ("Tracked layers", $"{Layers.GetArrayLength()}")));
         if (noteDrafts.Count > 0)
         {
             var (page, index) = noteDrafts.Keys.First();

@@ -64,11 +64,22 @@ public sealed partial class MainWindow
 
     private Task SetLayerAsync(int index, string mode) => EditAsync(new { op = "layer", index, mode });
 
-    private StackPanel LayerButtons(int index)
+    private Panel LayerButtons(int index)
     {
-        var buttons = Strip();
+        var buttons = RustyUi.Toolbar();
         foreach (string mode in new[] { "Show", "Hide", "Omit" })
-            buttons.Children.Add(ActionButton(mode, () => SetLayerAsync(index, mode), mode == Layers[index].GetProperty("mode").GetString()));
+        {
+            var selected = mode == Layers[index].GetProperty("mode").GetString();
+            var button = ActionButton(mode, () => SetLayerAsync(index, mode), selected);
+            AutomationProperties.SetName(button, $"{mode} layer{(selected ? ", current setting" : "")}");
+            ToolTipService.SetToolTip(button, mode switch
+            {
+                "Show" => "Include and display this layer",
+                "Hide" => "Include this layer switched off",
+                _ => "Leave out of active annotations. This is not redaction."
+            });
+            buttons.Children.Add(button);
+        }
         return buttons;
     }
 
@@ -92,19 +103,25 @@ public sealed partial class MainWindow
             }
         }
         selectedLayer = Math.Clamp(selectedLayer, 0, Layers.GetArrayLength() - 1);
-        var list = new ListView { MaxHeight = 234 };
+        static Grid Entry(FrameworkElement name, FrameworkElement match) => RustyUi.Cells((name, 2.85), (match, 1));
+        var header = Entry(RustyUi.Cell("Layer / visibility", muted: true), RustyUi.Cell("Page", numeric: true, muted: true));
+        header.Padding = new Thickness(12, 4, 14, 4);
+        var list = new ListView { Header = header, MaxHeight = 272, ItemContainerStyle = StyleFor("ResultItem") };
         AutomationProperties.SetName(list, "Current photo batch and saved PDF layers");
         for (int i = 0; i < Layers.GetArrayLength(); i++)
         {
             var layer = Layers[i];
             var page = layer.GetProperty("page");
-            string position = page.ValueKind == JsonValueKind.Number ? $"p. {page.GetInt32() + 1} · " : "";
+            string position = page.ValueKind == JsonValueKind.Number ? $"{page.GetInt32() + 1}" : "—";
             string status = layer.GetProperty("status").GetString() ?? "";
             string score = "";
             if (layer.TryGetProperty("confidence", out var confidence) && confidence.ValueKind == JsonValueKind.Number)
-                score = layer.GetProperty("manual").GetBoolean() ? "Manual · " : $"{confidence.GetDouble():P0} · ";
-            var item = new StackPanel { Spacing = 3, Margin = new Thickness(0, 4, 0, 4), MaxWidth = 244 };
-            item.Children.Add(Label($"{i + 1} · {layer.GetProperty("name")}"));
+                score = layer.GetProperty("manual").GetBoolean() ? "Manual" : $"{confidence.GetDouble():P0}";
+            var title = $"{i + 1} · {layer.GetProperty("name")}";
+            var detail = new StackPanel { Spacing = 3, Children = { RustyUi.Cell(title) } };
+            var result = new StackPanel { Spacing = 3, Children = { RustyUi.Cell(position, numeric: true) } };
+            if (score.Length > 0) result.Children.Add(RustyUi.Cell(score, numeric: true, muted: true));
+            var item = Entry(detail, result);
             if (layer.TryGetProperty("photo", out var photo))
             {
                 int index = photo.GetInt32(), layerIndex = i;
@@ -122,7 +139,9 @@ public sealed partial class MainWindow
                 AddCommand("Remove photo…", () => RemovePhotoAsync(index));
                 item.ContextFlyout = menu;
             }
-            item.Children.Add(Explain($"{position}{score}{layer.GetProperty("mode")} · {status}"));
+            var modeAndStatus = $"{layer.GetProperty("mode")} · {status}";
+            detail.Children.Add(RustyUi.Cell(modeAndStatus, muted: true));
+            AutomationProperties.SetName(item, $"{title}, {modeAndStatus}, page {position}, {score}");
             list.Items.Add(item);
         }
         list.SelectedIndex = selectedLayer;
@@ -140,7 +159,7 @@ public sealed partial class MainWindow
         if (current.TryGetProperty("photo", out var input))
         {
             int index = input.GetInt32();
-            Add(Strip(ActionButton("Match & refine", () => InspectPhotoAsync(index), true),
+            Add(RustyUi.Toolbar(ActionButton("Match & refine", () => InspectPhotoAsync(index), true),
                 ActionButton("Remove…", () => RemovePhotoAsync(index))));
         }
         if (current.GetProperty("page") is { ValueKind: JsonValueKind.Number } target)
