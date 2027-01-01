@@ -12,6 +12,15 @@ public sealed partial class MainWindow
     private Func<Task>? applyPlacement;
     private static readonly string[] PhotoViews = ["overlay", "ink", "original", "aligned", "photo"];
 
+    private static StackPanel SliderField(string title, Slider slider)
+    {
+        AutomationProperties.SetName(slider, title);
+        var value = RustyUi.Cell($"{slider.Value:0}", numeric: true);
+        slider.ValueChanged += (_, _) => value.Text = $"{slider.Value:0}";
+        var header = RustyUi.Cells((RustyUi.Cell(title), 3), (value, 1));
+        return new StackPanel { Children = { header, slider } };
+    }
+
     private void BuildMatch()
     {
         int index = ActivePhoto;
@@ -22,14 +31,13 @@ public sealed partial class MainWindow
             SelectedIndex = Array.IndexOf(PhotoViews, ViewKind), MinWidth = 146
         };
         AutomationProperties.SetName(compare, "Photo comparison view");
+        ToolTipService.SetToolTip(compare, "Use keys 1–5 to change the comparison view");
         compare.SelectionChanged += async (_, _) =>
         {
             if (compare.SelectedIndex >= 0 && PhotoViews[compare.SelectedIndex] != ViewKind)
                 await GuardAsync(() => EditAsync(new { op = "preview", view = PhotoViews[compare.SelectedIndex] }, false));
         };
-        var label = Caption(Draft.GetProperty("name").GetString() ?? "Photograph");
-        label.VerticalAlignment = VerticalAlignment.Center;
-        top.Content = Row(compare, label, ZoomControls());
+        ViewToolbar(compare, Draft.GetProperty("name").GetString() ?? "Photograph");
         var photos = new ComboBox
         {
             Header = $"Photo {index + 1} of {PhotoCount}", HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -41,21 +49,21 @@ public sealed partial class MainWindow
             if (photos.SelectedIndex >= 0 && photos.SelectedIndex != ActivePhoto)
                 await GuardAsync(() => InspectPhotoAsync(photos.SelectedIndex));
         };
-        var first = IconButton("\uE76B", "Previous photo");
-        var next = IconButton("\uE76C", "Next photo");
+        var first = IconButton("\uE76B", "Previous photo (Page Up)");
+        var next = IconButton("\uE76C", "Next photo (Page Down)");
         first.IsEnabled = index > 0;
         next.IsEnabled = index + 1 < PhotoCount;
         first.Click += async (_, _) => await GuardAsync(() => InspectPhotoAsync(index - 1));
         next.Click += async (_, _) => await GuardAsync(() => InspectPhotoAsync(index + 1));
-        Add(photos, Strip(first, next, ActionButton("Layers", () => { GoTo((int)Station.Layers); return Task.CompletedTask; }),
+        Add(photos, RustyUi.Toolbar(Strip(first, next), ActionButton("Layers", () => { GoTo((int)Station.Layers); return Task.CompletedTask; }),
             ActionButton("Remove…", () => RemovePhotoAsync(index))));
 
         var coverage = Draft.GetProperty("coverage").GetDouble();
         var confidence = Draft.GetProperty("match").GetDouble();
         int target = Draft.GetProperty("target").GetInt32();
-        var status = Draft.GetProperty("manual").GetBoolean() ? "Manual placement" : $"{confidence:P0} match";
-        Add(Heading($"{status} · p. {target + 1}"), Explain(Pages[target].GetString() ?? ""),
-            Explain($"{coverage:P2} ink coverage. Compare the overlay and ink alone. Hidden or missed printing is not redaction."));
+        var status = Draft.GetProperty("manual").GetBoolean() ? "Manual" : $"{confidence:P0}";
+        Add(Summary(("Output page", $"{target + 1}"), ("Match", status), ("Ink coverage", $"{coverage:P2}")),
+            Explain(Pages[target].GetString() ?? ""), Explain("Compare the overlay and ink alone. Hidden or missed printing is not redaction."));
         if (coverage == 0) Add(Explain("No ink detected. Try lowering the threshold."));
         else if (Draft.GetProperty("manual").GetBoolean() || confidence * 100 < state.GetProperty("cutoff").GetInt32() || coverage > .055)
             Add(Explain("Check carefully: manual placement, uncertain match or printed content may remain."));
@@ -88,10 +96,10 @@ public sealed partial class MainWindow
             if (!ready) Add(accept);
         }
 
-        var page = new NumberBox { Header = "Output page", Minimum = 1, Maximum = Count, Value = pending?.Page ?? target + 1, Width = 128 };
+        var page = new NumberBox { Header = "Output page", Minimum = 1, Maximum = Count, Value = pending?.Page ?? target + 1, MinWidth = 0 };
         var refine = new CheckBox { Content = "Refine using print", IsChecked = pending?.Refine ?? Draft.GetProperty("refine").GetBoolean() };
-        var threshold = new Slider { Header = "Ink threshold", Minimum = 10, Maximum = 220, StepFrequency = 1, Value = pending?.Threshold ?? Draft.GetProperty("threshold").GetDouble() };
-        var guard = new Slider { Header = "Print guard (px)", Minimum = 0, Maximum = 9, StepFrequency = 1, Value = pending?.Guard ?? Draft.GetProperty("guard").GetDouble() };
+        var threshold = new Slider { Minimum = 10, Maximum = 220, StepFrequency = 1, Value = pending?.Threshold ?? Draft.GetProperty("threshold").GetDouble() };
+        var guard = new Slider { Minimum = 0, Maximum = 9, StepFrequency = 1, Value = pending?.Guard ?? Draft.GetProperty("guard").GetDouble() };
         var color = new CheckBox { Content = "Colored ink only", IsChecked = pending?.Color ?? Draft.GetProperty("color").GetBoolean() };
         var corners = pending?.Corners ?? Draft.GetProperty("corners").EnumerateArray()
             .Select(point => new[] { point[0].GetDouble(), point[1].GetDouble() }).ToArray();
@@ -104,6 +112,7 @@ public sealed partial class MainWindow
             confirmed.IsEnabled = false;
             accept.IsEnabled = false;
             changed.Visibility = Visibility.Visible;
+            UpdateBadge();
         }
         if (pending != null) Pending();
         page.ValueChanged += (_, _) => Pending();
@@ -111,20 +120,21 @@ public sealed partial class MainWindow
         guard.ValueChanged += (_, _) => Pending();
         color.Click += (_, _) => Pending();
         refine.Click += (_, _) => Pending();
-        Add(Heading("Alignment"), page);
+        refine.VerticalAlignment = VerticalAlignment.Bottom;
+        Add(Heading("Alignment"), changed, RustyUi.Cells((page, 1), (refine, 1.45)));
         if (Draft.GetProperty("alternative") is { ValueKind: JsonValueKind.Number } second)
             Add(ActionButton($"Try second match · p. {second.GetInt32() + 1}", () =>
             {
                 page.Value = second.GetInt32() + 1;
                 return Task.CompletedTask;
             }));
-        Add(refine);
         if (ViewKind == "photo")
         {
             string[] labels = ["TL", "TR", "BR", "BL"];
             var corner = new ComboBox
             {
-                Header = "Corner to reposition", ItemsSource = new[] { "Top left", "Top right", "Bottom right", "Bottom left" }, SelectedIndex = 0
+                Header = "Corner to reposition", ItemsSource = new[] { "Top left", "Top right", "Bottom right", "Bottom left" },
+                SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
             };
             redrawPins = () =>
             {
@@ -150,7 +160,7 @@ public sealed partial class MainWindow
             corner.SelectionChanged += (_, _) => redrawPins?.Invoke();
             redrawPins();
             Add(corner, Explain("Drag each labeled corner to the print or click a new position. Continue clockwise, then apply."),
-                Strip(ActionButton("Turn labels", () =>
+                RustyUi.Toolbar(ActionButton("Turn labels", () =>
                 {
                     corners = [corners[1], corners[2], corners[3], corners[0]];
                     Pending();
@@ -180,14 +190,15 @@ public sealed partial class MainWindow
             modified = true;
         });
         applyPlacement = () => AlignAsync(false);
-        Add(threshold, guard, color, changed,
-            ActionButton("Apply adjustments", applyPlacement, true),
-            ActionButton("Reset unapplied edits", () =>
+        var apply = ActionButton("Apply adjustments", applyPlacement, true);
+        ToolTipService.SetToolTip(apply, "Apply adjustments (Enter)");
+        Add(SliderField("Ink threshold", threshold), SliderField("Print guard (px)", guard), color,
+            RustyUi.Toolbar(apply, ActionButton("Reset edits", () =>
             {
                 adjustments.Remove(index);
                 RenderWorkspace();
                 return Task.CompletedTask;
-            }),
+            })),
             ActionButton("Re-match across all pages", () => AlignAsync(true)),
             Explain("Raise threshold to reject shadows or increase print guard to suppress doubled text. Only accepted layers are saved."));
     }

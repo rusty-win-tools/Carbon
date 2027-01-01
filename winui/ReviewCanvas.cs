@@ -20,6 +20,7 @@ public sealed partial class MainWindow
         VerticalContentAlignment = VerticalAlignment.Center
     };
     private double zoom = 1;
+    private TextBlock? zoomValue;
     private Func<double, double, int>? cornerAt;
     private Action<int, double, double>? moveCorner;
 
@@ -88,6 +89,7 @@ public sealed partial class MainWindow
         var focus = center ?? new Point(viewport.HorizontalOffset + viewport.ActualWidth / 2, viewport.VerticalOffset + viewport.ActualHeight / 2);
         double old = zoom;
         zoom = factor == 0 ? 1 : Math.Clamp(zoom * factor, 1, 8);
+        if (zoomValue != null) zoomValue.Text = $"{zoom:P0}";
         SizePreview();
         DispatcherQueue.TryEnqueue(() => viewport.ChangeView(
             Math.Max(0, focus.X * zoom / old - viewport.ActualWidth / 2),
@@ -97,12 +99,15 @@ public sealed partial class MainWindow
     private StackPanel ZoomControls()
     {
         var smaller = IconButton("\uE71F", "Zoom out");
-        var fit = IconButton("\uE9A6", "Fit image");
+        var fit = IconButton("\uE9A6", "Fit image (double-click canvas)");
         var larger = IconButton("\uE8A3", "Zoom in");
+        zoomValue = RustyUi.Cell($"{zoom:P0}", numeric: true);
+        zoomValue.MinWidth = 48;
+        ToolTipService.SetToolTip(zoomValue, "Zoom relative to fit image");
         smaller.Click += (_, _) => ChangeZoom(.8);
         fit.Click += (_, _) => ChangeZoom(0);
         larger.Click += (_, _) => ChangeZoom(1.25);
-        return Strip(smaller, fit, larger);
+        return Strip(smaller, zoomValue, fit, larger);
     }
 
     private Task MovePageAsync(int from, int target)
@@ -113,7 +118,7 @@ public sealed partial class MainWindow
 
     private ListView OrderList()
     {
-        var pages = new ListView { MaxHeight = 328, IsItemClickEnabled = true,
+        var pages = new ListView { MaxHeight = 332, IsItemClickEnabled = true, ItemContainerStyle = StyleFor("ResultItem"),
             CanReorderItems = adjustments.Count == 0, CanDragItems = adjustments.Count == 0, AllowDrop = true };
         AutomationProperties.SetName(pages, "Output order and original page thumbnails");
         var counts = state.GetProperty("notes").EnumerateArray().GroupBy(n => n.GetProperty("page").GetInt32())
@@ -121,7 +126,7 @@ public sealed partial class MainWindow
         for (int i = 0; i < Count; i++)
         {
             int index = i;
-            var thumb = new Image { Width = 65, Height = 76, Stretch = Stretch.Uniform };
+            var thumb = new Image { Width = 48, Height = 60, Stretch = Stretch.Uniform };
             thumb.Loaded += async (_, _) =>
             {
                 if (thumb.Source != null || !thumb.IsLoaded || !LoadedPdf || station != Station.Arrange) return;
@@ -131,13 +136,20 @@ public sealed partial class MainWindow
                     if (thumb.IsLoaded) thumb.Source = await DecodeAsync(png);
                 });
             };
-            var info = counts.TryGetValue(index, out int count) ? $"\n{count} new comment(s)" : "";
-            var text = Explain($"{index + 1}  ·  {Pages[i]}{info}");
-            text.MaxWidth = 174;
-            text.MaxLines = 3;
-            text.VerticalAlignment = VerticalAlignment.Center;
-            var item = Strip(thumb, text);
+            var name = Pages[i].GetString() ?? "";
+            var text = RustyUi.Cell(name);
+            text.TextWrapping = TextWrapping.Wrap;
+            text.MaxLines = 2;
+            var label = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center, Children = { text } };
+            var comments = "";
+            if (counts.TryGetValue(index, out int count))
+            {
+                comments = count == 1 ? "1 new comment" : $"{count} new comments";
+                label.Children.Add(Caption(comments));
+            }
+            var item = Row(thumb, label, RustyUi.Cell($"{index + 1}", numeric: true));
             item.Tag = index;
+            AutomationProperties.SetName(item, $"Output page {index + 1}, {name}. {comments}");
             pages.Items.Add(item);
         }
         pages.SelectedIndex = PageIndex;
